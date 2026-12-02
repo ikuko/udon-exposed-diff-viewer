@@ -1,15 +1,26 @@
 name: Build Release
 
+run-name: Build Release (${{ inputs.version || 'latest' }})
+
 on: 
   workflow_dispatch:
     inputs:
       version:
-        description: "Version flag to use for the release. This will be used to determine the version of the package."
+        description: "VRChat SDK version to build (e.g. 3.11.0 or 3.11.0-beta.1). Leave empty to upgrade to the latest resolvable version."
         required: false
         type: string
+      deploy:
+        description: "Deploy to GitHub Pages after a successful build"
+        required: false
+        type: boolean
+        default: false
   # push:
   #   branches:
   #     - '**'
+
+concurrency:
+  group: build-release
+  cancel-in-progress: false
 
 jobs:
 
@@ -19,6 +30,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      committed: ${{ steps.commit.outputs.committed }}
+      version: ${{ steps.version.outputs.value }}
     env:
       packagePath: Packages/com.vrchat.worlds
     steps:
@@ -44,17 +58,89 @@ jobs:
       - uses: anatawa12/sh-actions/resolve-vpm-packages@1d155c7a26bcd0a54ffd9cb38fd66ab0d32d23cd
         name: Resolve VPM Packages
 
-      # Upgrade the com.vrchat.worlds package
-      - name: Upgrade com.vrchat.worlds
-        if: ${{ github.event.inputs.version == '' }}
-        run: vrc-get upgrade com.vrchat.worlds --yes || true
-        continue-on-error: true
-      - name: Upgrade com.vrchat.worlds
-        if: ${{ github.event.inputs.version != '' }}
+      # Normalize and validate the requested version
+      - name: Normalize Version
+        id: requested
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          vrc-get remove com.vrchat.worlds --yes || true
-          vrc-get install com.vrchat.worlds ${{ github.event.inputs.version }} --yes || true
-        continue-on-error: true
+          set -euo pipefail
+          input_version="${INPUT_VERSION:-}"
+          version="$(printf '%s' "$input_version" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          version="${version#[vV]}"
+          if [ -n "$version" ] && ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid version input: '${input_version}'. Expected a version like 3.11.0 or 3.11.0-beta.1."
+            exit 1
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+      # Install the requested com.vrchat.worlds version, or upgrade to the latest version
+      - name: Install com.vrchat.worlds
+        env:
+          REQUESTED_VERSION: ${{ steps.requested.outputs.value }}
+        run: |
+          set -euo pipefail
+          REQUESTED_VERSION="${REQUESTED_VERSION:-}"
+          package_json="${packagePath}/package.json"
+
+          current_version() {
+            node -e "try { process.stdout.write(require('./${packagePath}/package.json').version) } catch (e) {}"
+          }
+
+          current="$(current_version)"
+          echo "Current com.vrchat.worlds: ${current:-not installed}"
+
+          if [ -z "$REQUESTED_VERSION" ]; then
+            echo "No version specified; upgrading to the latest resolvable version."
+            set +e
+            output="$(vrc-get upgrade com.vrchat.worlds --yes 2>&1)"
+            status=$?
+            set -e
+            printf '%s\n' "$output"
+
+            if [ "$status" -ne 0 ]; then
+              if grep -qi 'nothing to do' <<< "$output"; then
+                echo "Already up to date; rebuilding the current version."
+              else
+                echo "::error::vrc-get upgrade failed with exit code ${status}."
+                exit "$status"
+              fi
+            fi
+          elif [ "$current" = "$REQUESTED_VERSION" ]; then
+            echo "com.vrchat.worlds ${REQUESTED_VERSION} is already installed; rebuilding it."
+          else
+            echo "Installing com.vrchat.worlds ${REQUESTED_VERSION}..."
+            vrc-get remove com.vrchat.worlds --yes || true
+
+            set +e
+            output="$(vrc-get install com.vrchat.worlds "$REQUESTED_VERSION" --yes 2>&1)"
+            status=$?
+            set -e
+            printf '%s\n' "$output"
+
+            if [ "$status" -ne 0 ] && ! grep -qi 'nothing to do' <<< "$output"; then
+              echo "::error::vrc-get install failed with exit code ${status}."
+              exit "$status"
+            fi
+          fi
+
+          actual="$(current_version)"
+          if [ -z "$actual" ]; then
+            echo "::error::Failed to read the installed version from ${package_json}."
+            exit 1
+          fi
+          if [ -n "$REQUESTED_VERSION" ] && [ "$actual" != "$REQUESTED_VERSION" ]; then
+            echo "::error::Requested com.vrchat.worlds ${REQUESTED_VERSION}, but ${actual} is installed."
+            exit 1
+          fi
+
+          required_unity="$(node -e "try { process.stdout.write(require('./${packagePath}/package.json').unity || '') } catch (e) {}")"
+          project_unity="$(sed -n 's/^m_EditorVersion:[[:space:]]*//p' ProjectSettings/ProjectVersion.txt | head -n 1)"
+          if [ -n "$required_unity" ] && [[ "$project_unity" != "$required_unity" && "$project_unity" != "$required_unity".* ]]; then
+            echo "::error::com.vrchat.worlds ${actual} requires Unity ${required_unity}, but the project uses ${project_unity}."
+            exit 1
+          fi
+          echo "Installed com.vrchat.worlds ${actual} (Unity ${project_unity})"
 
       # Get the Package version based on the package.json file
       - name: Get Version
@@ -89,3 +175,22 @@ jobs:
           add: UdonExposed/*
           tag: v${{env.version }} --force
           tag_push: "--force"
+
+  # Trigger the Pages deployment only when this run created a commit.
+  # Manual releases keep the old two-step flow unless the deploy input is checked.
+  deploy:
+    name: Trigger Deploy
+    needs: build
+    if: |
+      github.ref == 'refs/heads/main' &&
+      inputs.deploy == true &&
+      needs.build.outputs.committed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Trigger Deploy workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run deploy.yml --ref main

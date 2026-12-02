@@ -1,0 +1,6 @@
+# Versions listed here are skipped by the scheduled VRChat SDK check.
+# Add one version per line (without a leading "v"), for example:
+# 3.11.0-beta.2
+#
+# Use this when a version cannot be built automatically (for example, because
+# it requires a newer Unity version) and would otherwise block newer versions.

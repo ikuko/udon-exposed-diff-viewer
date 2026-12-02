@@ -1,0 +1,103 @@
+name: Check VRChat SDK
+
+on:
+  schedule:
+    # Every 6 hours. GitHub Actions cron uses UTC.
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only detect the next version; do not dispatch Build Release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: check-vrchat-sdk
+  cancel-in-progress: false
+
+jobs:
+  check:
+    # Do not run this in forks; only the upstream repository should dispatch releases.
+    if: github.repository == 'ikuko/udon-exposed-diff-viewer'
+    runs-on: ubuntu-latest
+    steps:
+      # Only the scripts and the skip list are needed.
+      - name: Checkout Scripts
+        uses: actions/checkout@3df4ab11eba7bda6032a0b82a6bb43b11571feac
+        with:
+          sparse-checkout: |
+            .github
+
+      - name: Setup vrc-get
+        uses: anatawa12/sh-actions/setup-vrc-get@1d155c7a26bcd0a54ffd9cb38fd66ab0d32d23cd
+
+      # Get all available com.vrchat.worlds versions from the same VPM
+      # repositories that the release workflow uses.
+      - name: Fetch Available SDK Versions
+        run: |
+          vrc-get info package com.vrchat.worlds --json-format 1 \
+            > "$RUNNER_TEMP/vrchat-worlds-versions.json"
+
+      # The UdonExposed directories are the source of truth for versions that
+      # have already been generated and committed to main.
+      - name: Fetch Generated Versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/contents/UdonExposed?ref=main" \
+            --jq '.[].name' > "$RUNNER_TEMP/generated-versions.txt"
+
+      # Do not queue another release while one is already running.
+      - name: Check for Running Release
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          running="$(gh run list \
+            --workflow=release.yml \
+            --limit 20 \
+            --json status \
+            --jq '[.[] | select(.status == "in_progress" or .status == "queued" or .status == "waiting")] | length')"
+          echo "running=$running" >> "$GITHUB_OUTPUT"
+          echo "Release runs in progress: $running"
+
+      - name: Plan Next SDK Version
+        id: plan
+        env:
+          INCLUDE_PRERELEASE: "true"
+          VRC_SDK_SKIP_FILE: .github/vrchat-sdk-skip.txt
+        run: |
+          node .github/scripts/check-vrchat-sdk.mjs \
+            "$RUNNER_TEMP/vrchat-worlds-versions.json" \
+            "$RUNNER_TEMP/generated-versions.txt"
+
+      # Dispatch one version per run. If several versions are missing, the
+      # next scheduled check picks the next oldest one after this release.
+      - name: Dispatch Build Release
+        if: |
+          steps.plan.outputs.version != '' &&
+          steps.guard.outputs.running == '0' &&
+          inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          echo "Dispatching Build Release for v${VERSION}"
+          gh workflow run release.yml \
+            --ref main \
+            -f version="$VERSION" \
+            -f deploy=true
+
+      - name: Result
+        run: |
+          echo "Detected version: ${{ steps.plan.outputs.version || '(none)' }}"
+          echo "Remaining candidates: ${{ steps.plan.outputs.count }}"
+          echo "Release already running: ${{ steps.guard.outputs.running }}"
+          echo "Dry run: ${{ inputs.dry_run }}"
