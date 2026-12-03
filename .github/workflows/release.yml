@@ -193,4 +193,5 @@ jobs:
       - name: Trigger Deploy workflow
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: gh workflow run deploy.yml --ref main
